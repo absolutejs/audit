@@ -1,6 +1,6 @@
 {
   "name": "@absolutejs/audit",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "description": "Cross-surface audit-event substrate for the AbsoluteJS ecosystem — append-only event log with pluggable sinks, optional hash-chain tamper-evidence, and live-wire helpers that thread sync mutations, queue jobs, runtime exits, and secret rotations into one unified log.",
   "repository": {
     "type": "git",
@@ -14,7 +14,7 @@
   "module": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "type": "module",
-  "license": "BSL-1.1",
+  "license": "BUSL-1.1",
   "author": "Alex Kahn",
   "absolutejs": {
     "manifestContract": 2
