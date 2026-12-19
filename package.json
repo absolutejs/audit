@@ -1,6 +1,6 @@
 {
   "name": "@absolutejs/audit",
-  "version": "0.2.5",
+  "version": "0.3.0",
   "description": "Cross-surface audit-event substrate for the AbsoluteJS ecosystem — append-only event log with pluggable sinks, optional hash-chain tamper-evidence, and live-wire helpers that thread sync mutations, queue jobs, runtime exits, and secret rotations into one unified log.",
   "repository": {
     "type": "git",
@@ -17,7 +17,8 @@
   "license": "BUSL-1.1",
   "author": "Alex Kahn",
   "absolutejs": {
-    "manifestContract": 2
+    "manifestContract": 2,
+    "doctorContract": 1
   },
   "publishConfig": {
     "access": "public"
@@ -33,7 +34,7 @@
     "soc2"
   ],
   "scripts": {
-    "build": "rm -rf dist && bun build src/index.ts src/manifest.ts --outdir dist --sourcemap --target=bun --external @absolutejs/handoff --external @absolutejs/manifest --external typebox --external 'typebox/*' && tsc --project tsconfig.build.json && absolute-manifest emit",
+    "build": "rm -rf dist && bun build src/index.ts src/manifest.ts --outdir dist --sourcemap --target=bun --external @absolutejs/reliability --external @absolutejs/handoff --external @absolutejs/manifest --external typebox --external 'typebox/*' && bun build src/diagnostics.ts --outdir dist --target=bun --minify --metafile=dist/diagnostics.meta.json && bun scripts/notices.ts && tsc --project tsconfig.build.json && absolute-manifest emit",
     "test": "bun test",
     "typecheck": "tsc --noEmit",
     "format": "prettier --write \"./**/*.{ts,json,md}\"",
@@ -45,13 +46,17 @@
   "dependencies": {
     "@absolutejs/handoff": "^0.1.2",
     "@absolutejs/manifest": "^0.10.0",
-    "typebox": "^1.4.8"
+    "typebox": "^1.4.8",
+    "@absolutejs/reliability": "0.2.1"
   },
   "devDependencies": {
     "@absolutejs/changelog": "^0.9.1",
     "@types/bun": "1.3.14",
     "prettier": "3.5.3",
-    "typescript": "5.8.3"
+    "typescript": "5.8.3",
+    "@absolutejs/doctor": "0.44.0",
+    "pg": "8.16.3",
+    "@types/pg": "8.15.5"
   },
   "exports": {
     ".": {
@@ -64,7 +69,11 @@
       "import": "./dist/manifest.js",
       "default": "./dist/manifest.js"
     },
-    "./manifest.json": "./dist/manifest.json"
+    "./manifest.json": "./dist/manifest.json",
+    "./diagnostics": {
+      "types": "./dist/diagnostics.d.ts",
+      "import": "./dist/diagnostics.js"
+    }
   },
   "files": [
     "CHANGELOG.md",

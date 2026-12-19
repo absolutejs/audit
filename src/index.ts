@@ -48,6 +48,8 @@
  *    30s interval; alert on errors climbing.
  */
 
+export * from './outbox';
+import { validate, timestamp, positive, snapshot } from './rules';
 import type { HandoffEvidence } from '@absolutejs/handoff';
 
 const INTEGRITY_KEY = '__integrity';
@@ -119,6 +121,7 @@ export type AuditEventFilter = {
  *   oldest retained event per writer.
  */
 export type AuditSink = {
+	readonly bestEffort?: boolean;
 	append: (event: AuditEvent) => Promise<void> | void;
 	list?: (filter?: AuditEventFilter) => Promise<AuditEvent[]> | AuditEvent[];
 	prune?: (before: number) => Promise<number> | number;
@@ -132,15 +135,18 @@ export type AuditSink = {
 
 /** Cumulative operator metrics from {@link Audit.metrics}. */
 export type AuditMetrics = {
+	pending: number;
+	rejected: number;
 	/** Successful `audit.append()` calls (broadcast to every sink, all succeeded). */
 	appended: number;
-	/** `audit.append()` calls where at least one sink threw. */
+	/** Appends rejected at admission or with at least one failed sink. */
 	appendErrors: number;
 	/** Per-sink error counts, keyed by sink `name` (or `"sink-<index>"`). */
 	sinkErrors: Record<string, number>;
 };
 
 export type AuditOptions = {
+	maxPending?: number;
 	/**
 	 * One or more sinks. Every `audit.append()` call writes to every
 	 * sink concurrently; sink errors don't block other sinks. A sink
@@ -148,7 +154,7 @@ export type AuditOptions = {
 	 */
 	sinks: AuditSink[];
 	/**
-	 * Per-sink error handler. Defaults to `console.warn`. Useful to
+	 * Sanitized error handler with a synthetic event. Defaults to `console.warn`. Useful to
 	 * route sink failures to a separate auditing stream (`audit.append`
 	 * itself would loop; the host wires a side-channel).
 	 */
@@ -183,107 +189,202 @@ export class AuditClosedError extends Error {
 	}
 }
 
-export const createAudit = (options: AuditOptions): Audit => {
-	const clock = options.clock ?? Date.now;
-	const onError =
-		options.onError ??
-		((error, sinkName) =>
-			console.warn(`[audit] sink "${sinkName}" threw:`, error));
-	const sinks = [...options.sinks];
-	const sinkName = (sink: AuditSink, index: number): string =>
-		sink.name ?? `sink-${index}`;
-	let closed = false;
-	let appended = 0;
-	let appendErrors = 0;
-	const sinkErrors: Record<string, number> = {};
-	for (let i = 0; i < sinks.length; i++) {
-		sinkErrors[sinkName(sinks[i]!, i)] = 0;
+export type AuditOutcome = {
+	index: number;
+	required: boolean;
+	status: 'accepted' | 'uncertain';
+};
+export class AuditDeliveryError extends Error {
+	constructor(
+		readonly reason: 'capacity' | 'invalid' | 'delivery' | 'drain',
+		readonly outcomes: AuditOutcome[] = [],
+		readonly failures = 1
+	) {
+		super('[audit] ' + reason + ' failure (' + failures + ')');
+		this.name = 'AuditDeliveryError';
 	}
-
+}
+/** Optional destinations are observed but cannot veto required writes. */
+export function bestEffort(sink: AuditSink): AuditSink {
+	validate('sink', sink);
 	return {
-		append: async (partial) => {
-			if (closed) throw new AuditClosedError();
-			const event: AuditEvent = {
-				at: partial.at ?? clock(),
-				kind: partial.kind,
-				...(partial.actor !== undefined ? { actor: partial.actor } : {}),
-				...(partial.target !== undefined
-					? { target: partial.target }
-					: {}),
-				...(partial.metadata !== undefined
-					? { metadata: partial.metadata }
-					: {})
-			};
-			const results = await Promise.allSettled(
-				sinks.map(async (sink, index) => {
-					try {
-						await sink.append(event);
-					} catch (error) {
-						const name = sinkName(sink, index);
-						sinkErrors[name] = (sinkErrors[name] ?? 0) + 1;
-						onError(error, name, event);
-						throw error;
-					}
-				})
-			);
-			const anyFailed = results.some(
-				(result) => result.status === 'rejected'
-			);
-			if (anyFailed) appendErrors += 1;
-			else appended += 1;
-		},
-		flush: async () => {
-			await Promise.allSettled(
-				sinks.map(async (sink, index) => {
-					if (sink.flush === undefined) return;
-					try {
-						await sink.flush();
-					} catch (error) {
-						onError(error, sinkName(sink, index), {
-							at: clock(),
-							kind: 'audit.flush.error'
-						});
-					}
-				})
-			);
-		},
-		close: async () => {
-			if (closed) return;
-			closed = true;
-			await Promise.allSettled(
-				sinks.map(async (sink, index) => {
-					if (sink.flush !== undefined) {
+		bestEffort: true,
+		name: sink.name,
+		append: sink.append.bind(sink),
+		flush: sink.flush?.bind(sink),
+		close: sink.close?.bind(sink),
+		list: sink.list?.bind(sink),
+		prune: sink.prune?.bind(sink)
+	};
+}
+function interval() {
+	return { pending: new Set<Promise<void>>(), failures: 0 };
+}
+export const createAudit = (options: AuditOptions): Audit => {
+	validate('createAudit', options);
+	if (!Array.isArray(options.sinks) || !options.sinks.length)
+		throw TypeError('Supply a nonempty audit sink array');
+	const sinks = Array.from(options.sinks, (sink, index) => {
+		validate('sink', sink);
+		const required = sink.bestEffort !== true;
+		const name = sink.name ?? 'sink-' + index;
+		const append = sink.append.bind(sink),
+			flush = sink.flush?.bind(sink),
+			close = sink.close?.bind(sink);
+		let tail = Promise.resolve();
+		function deliver(event: AuditEvent) {
+			if (!required || !flush) return append(event);
+			// A buffered sink must acknowledge this event before another can join its batch.
+			const result = tail.then(async () => {
+				await append(event);
+				await flush();
+			});
+			tail = result.catch(() => {});
+			return result;
+		}
+		return { index, name, required, deliver, flush, close };
+	});
+	const { clock = Date.now, maxPending = 1024, onError } = options;
+	const metrics: AuditMetrics = {
+		pending: 0,
+		rejected: 0,
+		appended: 0,
+		appendErrors: 0,
+		sinkErrors: Object.create(null)
+	};
+	for (const s of sinks) metrics.sinkErrors[s.name] = 0;
+	let current = interval(),
+		closing: Promise<void> | undefined,
+		barrier: Promise<void> | undefined;
+	const reporting = new Set<number>();
+	function report(index: number, phase: string) {
+		const name = sinks[index]?.name ?? 'audit';
+		if (index >= 0)
+			metrics.sinkErrors[name] = (metrics.sinkErrors[name] ?? 0) + 1;
+		if (reporting.has(index)) return;
+		reporting.add(index);
+		const release = () => {
+			reporting.delete(index);
+		};
+		try {
+			const err = new Error('[audit] ' + phase + ' failed');
+			if (!onError) console.warn(err.message);
+			else {
+				const result: unknown = onError(err, name, {
+					at: Date.now(),
+					kind: 'audit.' + phase + '.error'
+				});
+				if (
+					result &&
+					typeof (result as PromiseLike<unknown>).then === 'function'
+				) {
+					void Promise.resolve(result).then(release, release);
+					return;
+				}
+			}
+		} catch {
+			/* Observers cannot change delivery results. */
+		}
+		release();
+	}
+	async function append(input: Parameters<Audit['append']>[0]) {
+		if (closing) throw new AuditClosedError();
+		const group = current,
+			gate = barrier;
+		function reject(reason: 'invalid' | 'capacity'): never {
+			metrics.appendErrors++;
+			metrics.rejected++;
+			group.failures++;
+			report(-1, reason);
+			throw new AuditDeliveryError(reason);
+		}
+		if (metrics.pending >= maxPending) return reject('capacity');
+		metrics.pending++;
+		let finish!: () => void;
+		const token = new Promise<void>((resolve) => {
+			finish = resolve;
+		});
+		group.pending.add(token);
+		try {
+			let event: AuditEvent;
+			try {
+				event = snapshot({
+					...input,
+					at: input.at === undefined ? clock() : input.at
+				});
+			} catch {
+				return reject('invalid');
+			}
+			if (gate) await gate;
+			const results = await Promise.all(
+				sinks.map(
+					async ({ index, required, deliver }): Promise<AuditOutcome> => {
 						try {
-							await sink.flush();
-						} catch (error) {
-							onError(error, sinkName(sink, index), {
-								at: clock(),
-								kind: 'audit.close.flush.error'
-							});
+							await deliver(structuredClone(event));
+							return { index, required, status: 'accepted' };
+						} catch {
+							report(index, 'append');
+							return { index, required, status: 'uncertain' };
 						}
 					}
-					if (sink.close !== undefined) {
-						try {
-							await sink.close();
-						} catch (error) {
-							onError(error, sinkName(sink, index), {
-								at: clock(),
-								kind: 'audit.close.error'
-							});
-						}
-					}
-				})
+				)
 			);
-		},
-		metrics: () => ({
-			appendErrors,
-			appended,
-			sinkErrors: { ...sinkErrors }
-		})
+			if (results.some((r) => r.status === 'uncertain')) metrics.appendErrors++;
+			else metrics.appended++;
+			if (results.some((r) => r.required && r.status === 'uncertain')) {
+				group.failures++;
+				throw new AuditDeliveryError('delivery', results);
+			}
+		} finally {
+			metrics.pending--;
+			group.pending.delete(token);
+			finish();
+		}
+	}
+	function drain(close: boolean) {
+		if (closing) return closing;
+		const group = current,
+			prior = barrier;
+		current = interval();
+		const result = Promise.resolve().then(async () => {
+			if (prior) await prior;
+			await Promise.all(group.pending);
+			const phases: ('flush' | 'close')[] = close
+				? ['flush', 'close']
+				: ['flush'];
+			for (const phase of phases)
+				await Promise.all(
+					sinks.map(async (s) => {
+						try {
+							await s[phase]?.();
+						} catch {
+							if (s.required) group.failures++;
+							report(s.index, phase);
+						}
+					})
+				);
+			if (group.failures)
+				throw new AuditDeliveryError('drain', [], group.failures);
+		});
+		const settled = result.catch(() => {});
+		barrier = settled;
+		void settled.then(() => {
+			if (barrier === settled) barrier = undefined;
+		});
+		if (close) closing = result;
+		return result;
+	}
+	return {
+		append,
+		flush: () => drain(false),
+		close: () => drain(true),
+		metrics: () => ({ ...metrics, sinkErrors: { ...metrics.sinkErrors } })
 	};
 };
-
-// -----------------------------------------------------------------------------
+// Source listener APIs return void. The next drain still reports failures.
+function record(audit: Audit, event: Parameters<Audit['append']>[0]) {
+	void audit.append(event).catch(() => {});
+}
 // Bundled sinks
 // -----------------------------------------------------------------------------
 
@@ -302,15 +403,21 @@ export type MemorySinkOptions = {
  * Postgres.
  */
 export const memorySink = (options: MemorySinkOptions = {}): AuditSink => {
+	validate('memorySink', options);
 	const max = options.max ?? 10_000;
 	const events: AuditEvent[] = [];
 	return {
 		append: (event) => {
-			events.push(event);
+			events.push(snapshot(event));
 			while (events.length > max) events.shift();
 		},
 		list: (filter) => {
 			let out = events;
+			if (
+				(filter?.since !== undefined && !timestamp(filter.since)) ||
+				(filter?.until !== undefined && !timestamp(filter.until))
+			)
+				throw TypeError('Invalid audit window');
 			if (filter?.kind !== undefined) {
 				const needle = filter.kind;
 				out = out.filter((event) => event.kind.includes(needle));
@@ -328,16 +435,19 @@ export const memorySink = (options: MemorySinkOptions = {}): AuditSink => {
 				out = out.filter((event) => event.at <= until);
 			}
 			if (filter?.limit !== undefined) {
+				if (!positive(filter.limit)) throw TypeError('Invalid audit limit');
 				out = out.slice(-filter.limit);
 			}
-			return [...out];
+			return structuredClone(out);
 		},
 		name: 'memory',
 		prune: (before) => {
-			const dropped = events.filter((event) => event.at < before).length;
-			let i = 0;
-			while (i < events.length && events[i]!.at < before) i++;
-			events.splice(0, i);
+			if (!timestamp(before)) throw TypeError('Invalid audit cutoff');
+			let kept = 0;
+			for (const event of events)
+				if (event.at >= before) events[kept++] = event;
+			const dropped = events.length - kept;
+			events.length = kept;
 			return dropped;
 		}
 	};
@@ -358,12 +468,16 @@ export type ConsoleSinkOptions = {
  * appear in the JSON.
  */
 export const consoleSink = (options: ConsoleSinkOptions = {}): AuditSink => {
+	validate('consoleSink', options);
 	const stream = options.stream ?? 'log';
 	const stringify = options.stringify ?? ((event) => JSON.stringify(event));
 	return {
 		append: (event) => {
-			if (stream === 'error') console.error(stringify(event));
-			else console.log(stringify(event));
+			const value = stringify(snapshot(event));
+			if (typeof value !== 'string' || !value.trim() || /[\r\n]/.test(value))
+				throw TypeError('Expected a single audit line');
+			if (stream === 'error') console.error(value);
+			else console.log(value);
 		},
 		name: 'console'
 	};
@@ -392,17 +506,15 @@ const hmacSha256Hex = async (
 		false,
 		['sign']
 	);
-	return toHex(
-		await crypto.subtle.sign('HMAC', key, encoder.encode(message))
-	);
+	return toHex(await crypto.subtle.sign('HMAC', key, encoder.encode(message)));
 };
 
 const sortKeys = (value: unknown): unknown =>
 	value === null || typeof value !== 'object' || Array.isArray(value)
 		? value
 		: Object.fromEntries(
-				Object.entries(value as Record<string, unknown>).sort(
-					(left, right) => left[0].localeCompare(right[0])
+				Object.entries(value as Record<string, unknown>).sort((left, right) =>
+					left[0].localeCompare(right[0])
 				)
 			);
 
@@ -472,8 +584,15 @@ export const withIntegrity = (
 	sink: AuditSink,
 	options: WithIntegrityOptions = {}
 ): AuditSink => {
+	validate('sink', sink);
+	validate('integrity', options);
+	let paused = false;
 	const writerId = options.writerId ?? crypto.randomUUID();
 	const isResuming = options.writerId !== undefined;
+	if (isResuming && !options.loadWriterHead && !sink.list)
+		throw TypeError(
+			'Stable audit writers need a head loader or a readable sink'
+		);
 	const secret = options.secret;
 	const seedScanLimit = options.seedScanLimit ?? 1000;
 	let lastHash: string | undefined;
@@ -507,7 +626,7 @@ export const withIntegrity = (
 		await seed();
 		const previousHash = lastHash ?? GENESIS;
 		const hash = await hashAuditEvent(event, previousHash, secret);
-		lastHash = hash;
+
 		const integrity: AuditIntegrity = {
 			hash,
 			previousHash,
@@ -517,25 +636,39 @@ export const withIntegrity = (
 			...event,
 			metadata: { ...event.metadata, [INTEGRITY_KEY]: integrity }
 		});
+		await sink.flush?.();
+		lastHash = hash;
 	};
 
+	let closing: Promise<void> | undefined;
+	function queue(fn: () => Promise<void>) {
+		const result = appendChain.then(fn);
+		appendChain = result.catch(() => {
+			paused = true;
+		});
+		return result;
+	}
 	return {
-		append: (event) => {
-			// Chain onto the previous append. A throw doesn't poison the
-			// chain — the .catch absorbs it so the NEXT append still
-			// runs. The original promise propagates to the caller.
-			const next = appendChain.then(() => doAppend(event));
-			appendChain = next.catch(() => {});
-			return next;
+		bestEffort: sink.bestEffort,
+		append: async (event) => {
+			if (closing) throw new AuditClosedError();
+			const copy = snapshot(event);
+			await queue(async () => {
+				if (paused) throw Error('Audit writer paused for reconciliation');
+				await doAppend(copy);
+			});
 		},
-		close: async () => {
-			await appendChain;
-			await sink.close?.();
-		},
-		flush: async () => {
-			await appendChain;
-			await sink.flush?.();
-		},
+		close: () =>
+			(closing ??= queue(async () => {
+				await sink.close?.();
+				if (paused) throw Error('Audit writer paused');
+			})),
+		flush: () =>
+			closing ??
+			queue(async () => {
+				if (paused) throw Error('Audit writer paused');
+				await sink.flush?.();
+			}),
 		list: sink.list?.bind(sink),
 		name: sink.name ? `${sink.name}+integrity` : 'integrity',
 		prune: sink.prune?.bind(sink)
@@ -626,15 +759,13 @@ export type RuntimeTransitionLike = {
 export const recordRuntimeTransition =
 	(audit: Audit) =>
 	(event: RuntimeTransitionLike): void => {
-		void audit.append({
+		record(audit, {
 			kind: `runtime.${event.type}`,
 			metadata: {
 				...(event.pid !== undefined ? { pid: event.pid } : {}),
 				...(event.port !== undefined ? { port: event.port } : {}),
 				...(event.reason !== undefined ? { reason: event.reason } : {}),
-				...(event.exitCode !== undefined
-					? { exitCode: event.exitCode }
-					: {}),
+				...(event.exitCode !== undefined ? { exitCode: event.exitCode } : {}),
 				...(event.durationMs !== undefined
 					? { durationMs: event.durationMs }
 					: {})
@@ -691,13 +822,11 @@ export type RecordAgentRunOptions = {
  * copied. The durable audit trail contains identity pins, attribution,
  * lifecycle state, budget usage, and step/effect names only.
  */
-export const recordAgentRunEvent = (
-	audit: Audit,
-	options: RecordAgentRunOptions = {}
-) =>
+export const recordAgentRunEvent =
+	(audit: Audit, options: RecordAgentRunOptions = {}) =>
 	(event: AgentRunEventLike): void => {
 		const { run, step } = event;
-		void audit.append({
+		record(audit, {
 			actor: run.actor.agentId,
 			kind:
 				event.type === 'step.appended' && step !== undefined
@@ -747,15 +876,11 @@ export type JobLike = {
 export const recordQueueError =
 	(audit: Audit) =>
 	(error: unknown, job?: JobLike): void => {
-		void audit.append({
+		record(audit, {
 			kind: 'queue.error',
 			metadata: {
-				...(job?.kind !== undefined
-					? { jobKind: String(job.kind) }
-					: {}),
-				...(job?.attempts !== undefined
-					? { attempts: job.attempts }
-					: {}),
+				...(job?.kind !== undefined ? { jobKind: String(job.kind) } : {}),
+				...(job?.attempts !== undefined ? { attempts: job.attempts } : {}),
 				...(job?.maxAttempts !== undefined
 					? { maxAttempts: job.maxAttempts }
 					: {}),
@@ -782,7 +907,7 @@ export type SecretRotationLike = {
 export const recordSecretRotation =
 	(audit: Audit) =>
 	(event: SecretRotationLike): void => {
-		void audit.append({
+		record(audit, {
 			at: event.at,
 			kind: 'secrets.rotated',
 			metadata: { fingerprint: event.fingerprint },
@@ -798,7 +923,7 @@ export const recordSecretRotation =
 export const recordHandoffEvidence =
 	(audit: Audit) =>
 	(evidence: HandoffEvidence): void => {
-		void audit.append({
+		record(audit, {
 			at: evidence.at,
 			kind: `handoff.${evidence.operation}.${evidence.outcome}`,
 			metadata: {
@@ -807,9 +932,7 @@ export const recordHandoffEvidence =
 				outcome: evidence.outcome,
 				service: evidence.service,
 				source: evidence.source,
-				...(evidence.attempt === undefined
-					? {}
-					: { attempt: evidence.attempt })
+				...(evidence.attempt === undefined ? {} : { attempt: evidence.attempt })
 			},
 			target: evidence.correlationId
 		});
@@ -858,7 +981,7 @@ export const recordSyncActivity =
 	(event: EngineActivityLike): void => {
 		switch (event.type) {
 			case 'change':
-				void audit.append({
+				record(audit, {
 					...(event.at !== undefined ? { at: event.at } : {}),
 					kind: `sync.change.${event.op}`,
 					metadata: { version: event.version },
@@ -866,21 +989,21 @@ export const recordSyncActivity =
 				});
 				return;
 			case 'mutation':
-				void audit.append({
+				record(audit, {
 					...(event.at !== undefined ? { at: event.at } : {}),
 					kind: `sync.mutation.${event.status}`,
 					target: event.name
 				});
 				return;
 			case 'mutationBatch':
-				void audit.append({
+				record(audit, {
 					...(event.at !== undefined ? { at: event.at } : {}),
 					kind: `sync.batch.${event.status}`,
 					metadata: { names: event.names }
 				});
 				return;
 			case 'mutationRetry':
-				void audit.append({
+				record(audit, {
 					...(event.at !== undefined ? { at: event.at } : {}),
 					kind: 'sync.retry',
 					metadata: {

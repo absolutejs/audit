@@ -176,6 +176,40 @@ audit.metrics();
 
 Scrape on a 30s interval; alert on `appendErrors` climbing.
 
+## Migration from 0.2
+
+All sinks are required by default. A successful append waits for every required append and any corresponding flush. For a secondary mirror, wrap the sink in `bestEffort(sink)`. It still receives events and contributes to metrics. Its failures do not veto the primary result. Sink acceptance inherits the destination's durability guarantees. A memory or console sink is unsuitable as the sole durable record.
+
+- Await append and handle AuditDeliveryError. Inspect reason (invalid, capacity, delivery or drain). Delivery outcomes identify the zero-based sink index, required flag and accepted or uncertain status. Reconcile uncertain results. A failed fan-out can already have successful writes. Avoid replaying the entire event.
+- Use maxPending (default 1024) to bound in-flight events. Excess calls reject before reaching any sink. There is no automatic retry. Bound individual payload sizes and I/O duration at the host. Supply a nonempty kind, an integer epoch timestamp and JSON metadata. Events are snapshotted and isolated per destination.
+- Metrics are cumulative across callers. Use the result of your own append for business decisions. Error observers receive a sanitized error, configured sink name and synthetic event. Keep names free of secrets. Monitor rejected, pending, sinkErrors and appendErrors. Live listener helpers observe rejections in the background. Await flush or close to detect failures from those calls.
+- Each drain waits for the preceding interval and reports required failures including already rejected appends. Close stops new admissions immediately and attempts all close hooks even if flush failed. Bound the time your sinks take. Failed serialized writers pause, including after a failed initial load. Reconcile storage, then recreate with the verified writer position via loadWriterHead. Never share a writer ID across concurrent writers or assume a bounded history scan contains its latest event.
+- Memory retention now validates positive limits, isolates query results and prunes all expired rows regardless of insertion order. Run `absolute doctor --audit` or `absolute-doctor --audit` for configuration checks.
+
+## Durable delivery with PostgreSQL
+
+Apply AUDIT_OUTBOX_POSTGRES_SCHEMA once using your migration system. The dedicated table uses Reliability 0.2.1's fenced delivery and review protocol. Install pg for this example. Use the transaction's client for business writes. A failed insert or conflicting identity rolls the transaction back.
+
+```ts
+import {createAuditOutbox,createPostgresTransactionRunner,auditSinkDelivery} from '@absolutejs/audit'
+
+const outbox = createAuditOutbox(createPostgresTransactionRunner(pool))
+const scope = {tenant: 'shop', destination: 'ledger'}
+await outbox.transaction(async (tx, stage) => {
+  await tx.query('INSERT INTO purchases(id) VALUES ($1)', [purchaseId])
+  stage({...scope, eventId: purchaseId, event: {kind:'purchase.created', at: occurredAt}})
+})
+
+// Run separately after commit. Bind each worker to a trusted destination.
+const result = await outbox.runOnce({...scope, deliver: auditSinkDelivery(durableSink)})
+```
+
+Stage one intent per tenant, destination and stable event ID. Each intent retains exact JSONL bytes, including the newline. Identical re-enqueues deduplicate. Changed bytes conflict, so preserve the original timestamp and field order. Deduplication of audit rows does not make business SQL idempotent.
+
+Run workers from a scheduler. Each pass claims one row by default (limit 1–100). Use synchronized clocks, set leaseMs above normal delivery duration and bound worker concurrency. A custom deliver callback receives tenant, destination, eventId, event and body. Resolve only after confirmed delivery. A crashed worker can leave a started attempt uncertain. Unstarted leases can be reclaimed after expiry.
+
+Check result.unconfirmed and periodically inspect `await outbox.reviews(scope)`. Authorize reviewers in the host. After verifying the destination and stopping any outstanding send, call `await outbox.resolve({...scope,eventId}, {reviewId,actor,reason,decision})` with confirm if present or replay if absent. A replay makes only this row eligible again. Never replay an unknown outcome blindly. Protect the review data and retain the deduplication records. Run PostgreSQL tests against a disposable database using AUDIT_PG_TEST_URL.
+
 ## License
 
 [BSL-1.1](./LICENSE) with a Tier-A carveout: you can't use this to operate

@@ -68,7 +68,7 @@ describe('createAudit() — 0.0.1', () => {
 			},
 			sinks: [flakySink, memory]
 		});
-		await audit.append({ kind: 'event' });
+		await expect(audit.append({ kind: 'event' })).rejects.toMatchObject({reason:'delivery'});
 		expect(((await memory.list?.()) ?? []).length).toBe(1);
 		expect(errors).toHaveLength(1);
 		expect(errors[0]!.name).toBe('flaky');

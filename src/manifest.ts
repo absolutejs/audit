@@ -27,8 +27,6 @@ export type AuditToolRuntime = {
 
 const tool = toolFactory<AuditToolRuntime>();
 
-/* AuditOptions has no serializable keys: `sinks` is instance-valued → the
- * `sink` slot; `onError` / `clock` are function-valued → wiring concerns. */
 export const manifest = defineManifest<AuditOptions, AuditToolRuntime>()({
 	contract: 2,
 	identity: {
@@ -57,7 +55,8 @@ export const manifest = defineManifest<AuditOptions, AuditToolRuntime>()({
 					})
 				)
 			}),
-			title: 'In memory (queryable tail — pair with a durable sink for production)',
+			title:
+				'In memory (queryable tail — pair with a durable sink for production)',
 			wiring: {
 				code: 'memorySink(${settings})',
 				imports: [{ from: '@absolutejs/audit', names: ['memorySink'] }]
@@ -77,14 +76,19 @@ export const manifest = defineManifest<AuditOptions, AuditToolRuntime>()({
 					})
 				)
 			}),
-			title: 'Server logs (one JSON line per event — rides your existing log shipping)',
+			title:
+				'Server logs (one JSON line per event — rides your existing log shipping)',
 			wiring: {
 				code: 'consoleSink(${settings})',
 				imports: [{ from: '@absolutejs/audit', names: ['consoleSink'] }]
 			}
 		})
 	],
-	settings: Type.Object({}),
+	settings: Type.Object({
+		maxPending: Type.Optional(
+			Type.Integer({ minimum: 1, default: 1024, title: 'Pending audit events' })
+		)
+	}),
 	slots: {
 		sink: {
 			configPath: 'sinks',
@@ -136,9 +140,7 @@ export const manifest = defineManifest<AuditOptions, AuditToolRuntime>()({
 			input: Type.Object({
 				actor: Type.Optional(Type.String()),
 				kind: Type.Optional(Type.String()),
-				limit: Type.Optional(
-					Type.Integer({ maximum: 1000, minimum: 1 })
-				),
+				limit: Type.Optional(Type.Integer({ maximum: 1000, minimum: 1 })),
 				since: Type.Optional(Type.Number()),
 				until: Type.Optional(Type.Number())
 			})
@@ -169,9 +171,7 @@ export const manifest = defineManifest<AuditOptions, AuditToolRuntime>()({
 			input: Type.Object({
 				actor: Type.Optional(Type.String()),
 				kind: Type.String({ minLength: 1 }),
-				metadata: Type.Optional(
-					Type.Record(Type.String(), Type.Unknown())
-				),
+				metadata: Type.Optional(Type.Record(Type.String(), Type.Unknown())),
 				target: Type.Optional(Type.String())
 			})
 		}),
@@ -202,9 +202,7 @@ export const manifest = defineManifest<AuditOptions, AuditToolRuntime>()({
 				return `chain BROKEN at index ${result.brokenAt} of ${events.length} (event kind "${broken?.kind ?? 'unknown'}")`;
 			},
 			input: Type.Object({
-				limit: Type.Optional(
-					Type.Integer({ maximum: 10000, minimum: 1 })
-				)
+				limit: Type.Optional(Type.Integer({ maximum: 10000, minimum: 1 }))
 			})
 		})
 	},
@@ -212,7 +210,7 @@ export const manifest = defineManifest<AuditOptions, AuditToolRuntime>()({
 		{
 			id: 'default',
 			server: {
-				code: 'const audit = createAudit({ sinks: [${slot.sink}] });',
+				code: 'const audit = createAudit({ ...${settings}, sinks: [${slot.sink}] });',
 				imports: [{ from: '@absolutejs/audit', names: ['createAudit'] }],
 				placement: 'module-scope'
 			},
@@ -223,7 +221,7 @@ export const manifest = defineManifest<AuditOptions, AuditToolRuntime>()({
 				'Every event carries a hash link to the previous one, so any edit, removal, or reorder is detectable with verifyChain().',
 			id: 'tamper-evident',
 			server: {
-				code: 'const audit = createAudit({ sinks: [withIntegrity(${slot.sink})] });',
+				code: 'const audit = createAudit({ ...${settings}, sinks: [withIntegrity(${slot.sink})] });',
 				imports: [
 					{
 						from: '@absolutejs/audit',

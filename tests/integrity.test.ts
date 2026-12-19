@@ -165,7 +165,7 @@ describe('withIntegrity() + verifyChain() — 0.0.1', () => {
 		releaseAppend();
 		await Promise.all([flush, close]);
 		expect(lifecycle[0]).toBe('append');
-		expect(lifecycle.slice(1).sort()).toEqual(['close', 'flush']);
+		expect(lifecycle.slice(1).sort()).toEqual(['close', 'flush','flush']);
 	});
 
 	test('adds drain lifecycle methods to immediate sinks', async () => {
