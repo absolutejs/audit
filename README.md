@@ -140,6 +140,11 @@ const result = await verifyChain(events, 'shared-key');
 - **HMAC mode** (when you provide `secret`) means an attacker with write
   access still can't forge a valid chain. Without a secret, the chain uses
   SHA-256 — modification is detectable but a writer can forge new chains.
+- **Pruned logs**: once `prune` has removed the oldest events, pass
+  `verifyChain(events, secret, { pruned: true })`. Each writer's first kept
+  link is taken as given and everything after it is verified. A removed start
+  can't be told from a pruned one, so also compare the first event with your
+  retention window.
 - The integrity link rides in `metadata.__integrity`, so any sink (memory,
   jsonb, S3 JSON) preserves it through serialization round-trips.
 
@@ -175,6 +180,47 @@ audit.metrics();
 ```
 
 Scrape on a 30s interval; alert on `appendErrors` climbing.
+
+## Health checks
+
+`@absolutejs/audit/health` gives a status page its checks, for
+[`@absolutejs/health`](https://github.com/absolutejs/health):
+
+```ts
+import { createHealthChecker } from '@absolutejs/health';
+import { createAuditHealthChecks } from '@absolutejs/audit/health';
+
+const checker = createHealthChecker({
+  checks: createAuditHealthChecks({
+    // With the outbox: also read the records waiting for a person.
+    reviews: () => outbox.reviews({ tenant: 'shop', destination: 'ledger' })
+  })
+});
+```
+
+| Check | Warns | Fails |
+|---|---|---|
+| `audit_delivery` | one write to a required sink failed, or one hasn't finished for a minute | 3 in a row or half of them; at once for refused credentials |
+| `audit_copies` | 1% of the writes to a `bestEffort` sink failed | never: the trail itself is complete |
+| `audit_intake` | a record was malformed or came after `close()`, or the queue is 80% full | at once when a full queue refuses records; 3 refused in a row |
+| `audit_writers` | a resumed `withIntegrity` writer didn't find its last record and started a new chain | a writer stopped after a write it couldn't confirm, until it is replaced or closed |
+| `audit_chain` | never | `verifyChain` found a break, until that chain verifies |
+| `audit_alerts` | `onError` threw or hangs | never |
+| `audit_outbox_staging` | a change couldn't be saved with its record (what your own code throws doesn't count) | 3 in a row or half of them |
+| `audit_outbox_delivery` | claiming or delivering a saved record failed | 3 in a row or half of them |
+| `audit_outbox_worker` | a saved record waited 10 minutes for a worker that ran in this process before | never: leave it out if the worker moves between processes |
+| `audit_reviews` | records wait for a person, or can't be read | never: they are kept |
+
+Each sink is judged by itself, so one that always fails can't hide behind the
+others. All checks are for the team; `describe` can make one public. Everything
+records as it runs, and quiet is never broken. Messages never hold anything from
+a record, or the name of a sink, tenant or destination.
+
+Options: `windowMs` (15 min), `failAfter` (3), `warnShare` (0.01, for copies and
+`onError`; anything else warns at one), `stuckAfterMs` (1 min), `warnLoad` (0.8),
+`unworkedAfterMs` (10 min), `reviews`, `graceMs` (2 min after start, while a
+failing check passes with `observed.wouldBe`), `exclude`, `describe` and `group`.
+The log is per process: each instance reports what it saw itself.
 
 ## Migration from 0.2
 
