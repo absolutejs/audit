@@ -5,6 +5,28 @@
 		{
 			"changes": [
 				{
+					"kind": "added",
+					"summary": "`@absolutejs/audit/health`: ten health checks for a status page, covering writes to each sink, refused records, stopped chain writers, broken chains, `onError`, and saving, delivering and reviewing outbox records",
+					"symbols": [
+						"createAuditHealthChecks",
+						"clearAuditHealthLog"
+					]
+				},
+				{
+					"kind": "added",
+					"summary": "A log whose oldest events were pruned can be verified from the oldest one kept, with `verifyChain(events, secret, { pruned: true })`; it was always reported as broken at its first event",
+					"symbols": [
+						"verifyChain",
+						"VerifyChainOptions"
+					]
+				}
+			],
+			"date": "2026-12-19",
+			"version": "0.3.1"
+		},
+		{
+			"changes": [
+				{
 					"kind": "breaking",
 					"migration": {
 						"instruction": "Await append and drains. Handle partial results directly, mark optional mirrors with bestEffort and reconcile failed writers. Apply AUDIT_OUTBOX_POSTGRES_SCHEMA before using the outbox. See the README migration guide.",

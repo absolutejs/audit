@@ -50,6 +50,19 @@
 
 export * from './outbox';
 import { validate, timestamp, positive, snapshot } from './rules';
+import {
+	auditSinkId,
+	forgetAuditPart,
+	recordAuditFailure,
+	recordAuditProblem,
+	recordAuditSuccess,
+	recordChainBroken,
+	recordChainRestart,
+	recordChainVerified,
+	startAuditWait,
+	trackAuditLoad,
+	trackAuditWriter
+} from './healthLog';
 import type { HandoffEvidence } from '@absolutejs/handoff';
 
 const INTEGRITY_KEY = '__integrity';
@@ -242,7 +255,30 @@ export const createAudit = (options: AuditOptions): Audit => {
 			tail = result.catch(() => {});
 			return result;
 		}
-		return { index, name, required, deliver, flush, close };
+		const series = required ? ('delivery' as const) : ('copies' as const);
+		const key = String(auditSinkId(sink));
+		/* The outcome of every write, flush and close, for `./health`. */
+		async function watched(run: () => unknown) {
+			const done = startAuditWait(series, key);
+			try {
+				await run();
+				recordAuditSuccess(series, key);
+			} catch (error) {
+				recordAuditFailure(series, key, error);
+				throw error;
+			} finally {
+				done();
+			}
+		}
+		return {
+			index,
+			name,
+			required,
+			deliver: (event: AuditEvent) => watched(() => deliver(event)),
+			flush: flush && (() => watched(flush)),
+			close: close && (() => watched(close)),
+			forget: () => forgetAuditPart(series, key)
+		};
 	});
 	const { clock = Date.now, maxPending = 1024, onError } = options;
 	const metrics: AuditMetrics = {
@@ -253,6 +289,7 @@ export const createAudit = (options: AuditOptions): Audit => {
 		sinkErrors: Object.create(null)
 	};
 	for (const s of sinks) metrics.sinkErrors[s.name] = 0;
+	const untrack = trackAuditLoad(metrics, maxPending);
 	let current = interval(),
 		closing: Promise<void> | undefined,
 		barrier: Promise<void> | undefined;
@@ -278,20 +315,42 @@ export const createAudit = (options: AuditOptions): Audit => {
 					result &&
 					typeof (result as PromiseLike<unknown>).then === 'function'
 				) {
-					void Promise.resolve(result).then(release, release);
+					const done = startAuditWait('alerts', 'observer');
+					void Promise.resolve(result).then(
+						() => {
+							done();
+							recordAuditSuccess('alerts', 'observer');
+							release();
+						},
+						(error: unknown) => {
+							done();
+							recordAuditFailure('alerts', 'observer', error);
+							release();
+						}
+					);
 					return;
 				}
+				recordAuditSuccess('alerts', 'observer');
 			}
-		} catch {
+		} catch (error) {
+			recordAuditFailure('alerts', 'observer', error);
 			/* Observers cannot change delivery results. */
 		}
 		release();
 	}
 	async function append(input: Parameters<Audit['append']>[0]) {
-		if (closing) throw new AuditClosedError();
+		if (closing) {
+			recordAuditProblem('intake', 'closed', 'closed');
+			throw new AuditClosedError();
+		}
 		const group = current,
 			gate = barrier;
 		function reject(reason: 'invalid' | 'capacity'): never {
+			recordAuditProblem(
+				'intake',
+				reason,
+				reason === 'capacity' ? 'full' : 'invalid'
+			);
 			metrics.appendErrors++;
 			metrics.rejected++;
 			group.failures++;
@@ -315,6 +374,8 @@ export const createAudit = (options: AuditOptions): Audit => {
 			} catch {
 				return reject('invalid');
 			}
+			recordAuditSuccess('intake', 'capacity');
+			recordAuditSuccess('intake', 'invalid');
 			if (gate) await gate;
 			const results = await Promise.all(
 				sinks.map(
@@ -371,7 +432,16 @@ export const createAudit = (options: AuditOptions): Audit => {
 		void settled.then(() => {
 			if (barrier === settled) barrier = undefined;
 		});
-		if (close) closing = result;
+		if (close) {
+			closing = result;
+			void result.then(
+				() => {
+					untrack();
+					for (const s of sinks) s.forget();
+				},
+				() => untrack()
+			);
+		}
 		return result;
 	}
 	return {
@@ -594,6 +664,7 @@ export const withIntegrity = (
 			'Stable audit writers need a head loader or a readable sink'
 		);
 	const secret = options.secret;
+	const health = trackAuditWriter(sink);
 	const seedScanLimit = options.seedScanLimit ?? 1000;
 	let lastHash: string | undefined;
 	let seeded = false;
@@ -619,6 +690,8 @@ export const withIntegrity = (
 		const head = [...recent]
 			.reverse()
 			.find((event) => readIntegrity(event)?.writerId === writerId);
+		// Events older than the scan may hold the head: this may be a second start.
+		if (!head && recent.length >= seedScanLimit) recordChainRestart();
 		lastHash = head ? (readIntegrity(head)?.hash ?? GENESIS) : GENESIS;
 	};
 
@@ -645,10 +718,11 @@ export const withIntegrity = (
 		const result = appendChain.then(fn);
 		appendChain = result.catch(() => {
 			paused = true;
+			if (!closing) health.paused();
 		});
 		return result;
 	}
-	return {
+	const wrapped: AuditSink = {
 		bestEffort: sink.bestEffort,
 		append: async (event) => {
 			if (closing) throw new AuditClosedError();
@@ -656,10 +730,12 @@ export const withIntegrity = (
 			await queue(async () => {
 				if (paused) throw Error('Audit writer paused for reconciliation');
 				await doAppend(copy);
+				health.wrote();
 			});
 		},
 		close: () =>
 			(closing ??= queue(async () => {
+				health.closed();
 				await sink.close?.();
 				if (paused) throw Error('Audit writer paused');
 			})),
@@ -673,6 +749,7 @@ export const withIntegrity = (
 		name: sink.name ? `${sink.name}+integrity` : 'integrity',
 		prune: sink.prune?.bind(sink)
 	};
+	return wrapped;
 };
 
 /**
@@ -700,6 +777,16 @@ export type ChainVerificationResult = {
 	brokenAt?: number;
 };
 
+export type VerifyChainOptions = {
+	/**
+	 * The oldest events were pruned, so each writer's first event here links to
+	 * one that is gone. That first link is taken as given and everything after
+	 * it is verified. Compare the first event with what your retention window
+	 * should have kept: a removed start can't be told from a pruned one.
+	 */
+	pruned?: boolean;
+};
+
 /**
  * Verify a chain. Pass events oldest-first. Each writer's sub-chain
  * is verified independently (events without a `writerId` share one
@@ -708,7 +795,8 @@ export type ChainVerificationResult = {
  */
 export const verifyChain = async (
 	events: AuditEvent[],
-	secret?: string
+	secret?: string,
+	options: VerifyChainOptions = {}
 ): Promise<ChainVerificationResult> => {
 	const heads = new Map<string, string>();
 	for (let index = 0; index < events.length; index += 1) {
@@ -716,17 +804,22 @@ export const verifyChain = async (
 		if (event === undefined) return { brokenAt: index, ok: false };
 		const integrity = readIntegrity(event);
 		const chain = integrity?.writerId ?? GENESIS;
-		const previousHash = heads.get(chain) ?? GENESIS;
+		const previousHash =
+			heads.get(chain) ??
+			(options.pruned ? integrity?.previousHash : undefined) ??
+			GENESIS;
 		const expected = await hashAuditEvent(event, previousHash, secret);
 		if (
 			integrity === undefined ||
 			integrity.previousHash !== previousHash ||
 			integrity.hash !== expected
 		) {
+			recordChainBroken(integrity?.writerId);
 			return { brokenAt: index, ok: false };
 		}
 		heads.set(chain, integrity.hash);
 	}
+	recordChainVerified(heads.keys());
 	return { ok: true };
 };
 

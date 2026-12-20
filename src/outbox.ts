@@ -6,6 +6,17 @@ import {
 	type WebhookReview
 } from '@absolutejs/reliability';
 import { snapshot, text, positive, validate } from './rules';
+import {
+	recordAuditFailure,
+	recordAuditProblem,
+	recordAuditSuccess,
+	recordOutboxRun,
+	recordOutboxStaged,
+	recordReviewed,
+	recordReviewList,
+	recordReviewNeeded,
+	startAuditWait
+} from './healthLog';
 import type { AuditEvent, AuditSink } from './index';
 export {
 	createPostgresTransactionRunner,
@@ -24,6 +35,8 @@ function scope({ tenant, destination }: AuditDestination) {
 		throw TypeError('Missing audit scope');
 	return { provider: destination, streamId: tenant };
 }
+const scopeKey = (input: AuditDestination) =>
+	JSON.stringify([input.tenant, input.destination]);
 function encode(input: AuditIntent) {
 	const key = scope(input);
 	if (!text(input.eventId)) throw TypeError('Missing audit event ID');
@@ -66,16 +79,30 @@ export function createAuditOutbox(runner: TransactionRunner) {
 				stage: (intent: AuditIntent) => void
 			) => Promise<T>
 		) {
-			return runner.transaction(async (client) => {
+			const scopes = new Set<string>();
+			/* What `run` throws is the app's own business, not the outbox's. */
+			let own = false;
+			const result = runner.transaction(async (client) => {
+				own = false;
+				scopes.clear();
 				const staged: ReturnType<typeof encode>[] = [];
 				let open = true;
 				const stage = (input: AuditIntent) => {
 					if (!open) throw Error('Audit transaction ended');
-					staged.push(encode(input));
+					try {
+						staged.push(encode(input));
+					} catch (error) {
+						recordAuditProblem('intake', 'invalid', 'invalid');
+						throw error;
+					}
+					scopes.add(scopeKey(input));
 				};
 				let result: T;
 				try {
 					result = await run(client, stage);
+				} catch (error) {
+					own = true;
+					throw error;
 				} finally {
 					open = false;
 				}
@@ -85,6 +112,17 @@ export function createAuditOutbox(runner: TransactionRunner) {
 				for (const item of staged) await bound.enqueue(item);
 				return result;
 			});
+			return result.then(
+				(value) => {
+					if (scopes.size) recordAuditSuccess('outbox', 'stage');
+					for (const key of scopes) recordOutboxStaged(key);
+					return value;
+				},
+				(error: unknown) => {
+					if (!own) recordAuditFailure('outbox', 'stage', error);
+					throw error;
+				}
+			);
 		},
 		async runOnce(
 			options: AuditDestination & {
@@ -95,15 +133,39 @@ export function createAuditOutbox(runner: TransactionRunner) {
 		) {
 			validate('worker', options);
 			const { deliver, leaseMs = 60000, limit = 1 } = options;
-			const claims = await store.claimPending({
-				...scope(options),
-				leaseMs,
-				limit
-			});
+			const key = scopeKey(options);
+			const claimed = startAuditWait('outbox', 'claim');
+			const claims = await store
+				.claimPending({ ...scope(options), leaseMs, limit })
+				.catch((error: unknown) => {
+					recordAuditFailure('outbox', 'claim', error);
+					throw error;
+				})
+				.finally(claimed);
+			recordAuditSuccess('outbox', 'claim');
+			recordOutboxRun(key, claims.length < limit);
 			const results = await Promise.allSettled(
-				claims.map((claim) =>
-					deliverWebhookClaim(store, claim, async (row) => deliver(decode(row)))
-				)
+				claims.map(async (claim) => {
+					const part = 'deliver:' + options.destination;
+					const done = startAuditWait('outbox', part);
+					let started = false;
+					try {
+						await deliverWebhookClaim(store, claim, async (row) => {
+							started = true;
+							await deliver(decode(row));
+						});
+						recordAuditSuccess('outbox', part);
+						recordReviewed(key, claim.event.eventId);
+					} catch (error) {
+						recordAuditFailure('outbox', part, error);
+						// Before it starts, a worker can simply take it again.
+						if (started) recordReviewNeeded(key, claim.event.eventId);
+						else recordOutboxStaged(key);
+						throw error;
+					} finally {
+						done();
+					}
+				})
 			);
 			return {
 				claimed: claims.length,
@@ -116,17 +178,22 @@ export function createAuditOutbox(runner: TransactionRunner) {
 			if (!positive(limit) || limit > 1000)
 				throw TypeError('Invalid review limit');
 			const rows = await store.listIndeterminate({ ...scope(options), limit });
+			recordReviewList(
+				scopeKey(options),
+				rows.map(({ event }) => event.eventId),
+				rows.length < limit
+			);
 			return rows.map(({ event, reviewId, reviews }) => ({
 				...decode(event),
 				reviewId,
 				reviews
 			}));
 		},
-		resolve(
+		async resolve(
 			options: AuditDestination & { eventId: string },
 			review: AuditReview
 		) {
-			return store.resolve(
+			await store.resolve(
 				{ ...scope(options), eventId: options.eventId },
 				{
 					reviewId: review.reviewId,
@@ -135,6 +202,9 @@ export function createAuditOutbox(runner: TransactionRunner) {
 					decision: review.decision
 				}
 			);
+			recordReviewed(scopeKey(options), options.eventId);
+			// A replayed delivery waits for a worker again.
+			if (review.decision === 'replay') recordOutboxStaged(scopeKey(options));
 		}
 	};
 }

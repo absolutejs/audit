@@ -5,6 +5,12 @@ import {
   createPostgresTransactionRunner,
   AUDIT_OUTBOX_POSTGRES_SCHEMA,
 } from "../src";
+import {
+  clearAuditHealthLog,
+  createAuditHealthChecks,
+  type AuditHealthCheckName,
+  type AuditHealthOptions,
+} from "../src/health";
 const url = process.env.AUDIT_PG_TEST_URL;
 if (url) {
   const schema = "outbox_" + crypto.randomUUID().replaceAll("-", "");
@@ -136,5 +142,60 @@ if (url) {
     });
     expect(result.unconfirmed).toBe(1);
     expect(await outbox.reviews(row)).toHaveLength(0);
+  });
+  test("health follows a record from saved, through uncertain, to reviewed", async () => {
+    clearAuditHealthLog();
+    const row = { ...intent, destination: "health", eventId: "health" };
+    const status = async (
+      name: AuditHealthCheckName,
+      options: AuditHealthOptions = {},
+    ) => {
+      const check = createAuditHealthChecks({ graceMs: 0, ...options }).find(
+        (candidate) => candidate.name === name,
+      );
+      const result = await check?.check(new AbortController().signal);
+      return result && typeof result === "object" ? result.status : result;
+    };
+    const later = () => Date.now() + 11 * 60_000;
+    const ok = async () => {};
+    await outbox.transaction(async (_, stage) => stage(row));
+    // No worker has run here yet, so another process may do it.
+    expect(await status("audit_outbox_worker", { now: later })).toBe("pass");
+    expect(
+      (await outbox.runOnce({ ...row, limit: 2, deliver: ok })).confirmed,
+    ).toBe(1);
+    expect(await status("audit_outbox_delivery")).toBe("pass");
+
+    const next = { ...row, eventId: "next" };
+    await outbox.transaction(async (_, stage) => stage(next));
+    expect(await status("audit_outbox_worker")).toBe("pass");
+    expect(await status("audit_outbox_worker", { now: later })).toBe("warn");
+    const deliver = async () => {
+      throw Error("fetch failed");
+    };
+    expect(
+      (await outbox.runOnce({ ...next, limit: 2, deliver })).unconfirmed,
+    ).toBe(1);
+    expect(await status("audit_outbox_worker", { now: later })).toBe("pass");
+    expect(await status("audit_outbox_delivery")).toBe("warn");
+    expect(await status("audit_reviews")).toBe("warn");
+
+    // A restart forgets it; reading the reviews finds it again.
+    clearAuditHealthLog();
+    expect(await status("audit_reviews")).toBe("pass");
+    const reviews = () => outbox.reviews(next);
+    expect(await status("audit_reviews", { reviews })).toBe("warn");
+    expect(await status("audit_reviews")).toBe("warn");
+
+    const [entry] = await reviews();
+    await outbox.resolve(next, {
+      actor: "operator",
+      decision: "replay",
+      reason: "absent",
+      reviewId: entry!.reviewId,
+    });
+    expect(await status("audit_reviews")).toBe("pass");
+    expect((await outbox.runOnce({ ...next, deliver: ok })).confirmed).toBe(1);
+    expect(await status("audit_reviews", { reviews })).toBe("pass");
   });
 }
