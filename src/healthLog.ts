@@ -23,7 +23,12 @@ export type AuditFailureKind =
 	| 'full'
 	| 'invalid'
 	| 'paused'
+	| 'readonly'
 	| 'rejected'
+	/** The store's tables are missing or out of date. Lasts. */
+	| 'schema'
+	/** The store is out of disk space. */
+	| 'space'
 	| 'timeout';
 
 export type AuditHealthEvent = {
@@ -188,23 +193,78 @@ const causesOf = (error: unknown) => {
 	return chain;
 };
 
+const FAILURE_KINDS: ReadonlySet<string> = new Set<AuditFailureKind>([
+	'busy',
+	'closed',
+	'credentials',
+	'down',
+	'error',
+	'full',
+	'invalid',
+	'paused',
+	'readonly',
+	'rejected',
+	'schema',
+	'space',
+	'timeout'
+]);
+
+/** The property a sink sets on an error (or its cause) to say what kind of
+ *  failure it is, when only the sink knows: its own buffer is "full". */
+export const AUDIT_FAILURE = 'auditFailure';
+
+/**
+ * An error that says its kind, for a sink to throw (or pass as `cause`). Only
+ * the name and the kind are read; the message never reaches the log.
+ */
+export const auditFailure = (
+	kind: AuditFailureKind,
+	message = 'Audit write failed',
+	options: { cause?: unknown; name?: string } = {}
+): Error & { auditFailure: AuditFailureKind } => {
+	const error = new Error(
+		message,
+		options.cause === undefined ? undefined : { cause: options.cause }
+	);
+	if (options.name) error.name = options.name;
+	return Object.assign(error, { auditFailure: kind });
+};
+
+/* AWS SDK v3 puts the HTTP status under `$metadata`. */
+const statusOf = (error: unknown) =>
+	Number(
+		read(error, 'status') ??
+			read(error, 'statusCode') ??
+			read(read(error, '$metadata'), 'httpStatusCode')
+	);
+
 const kindOf = (error: unknown): AuditFailureKind => {
-	const text = ['name', 'code', 'message']
+	const hinted = read(error, AUDIT_FAILURE);
+	if (typeof hinted === 'string' && FAILURE_KINDS.has(hinted))
+		return hinted as AuditFailureKind;
+	/* Bun's SQL client keeps the SQLSTATE in `errno`, postgres.js in `code`. */
+	const text = ['name', 'code', 'errno', 'message']
 		.map((name) => read(error, name))
 		.filter((part) => typeof part === 'string')
 		.join(' ');
-	const status = Number(read(error, 'status') ?? read(error, 'statusCode'));
+	const status = statusOf(error);
 	if (/Audit writer paused/u.test(text)) return 'paused';
+	if (/\b(?:42P01|42703|3F000)\b|relation .* does not exist/u.test(text))
+		return 'schema';
 	if (
 		status === 401 ||
 		status === 403 ||
 		/\b(?:28P01|28000|42501)\b/u.test(text) ||
-		/unauthori[sz]ed|access.?denied|password authentication/iu.test(text)
+		/unauthori[sz]ed|access.?denied|password authentication|InvalidAccessKeyId|SignatureDoesNotMatch|ExpiredToken|InvalidToken|CredentialsProviderError/iu.test(
+			text
+		)
 	)
 		return 'credentials';
+	if (/\b25006\b|read-only transaction/u.test(text)) return 'readonly';
+	if (/\b53100\b|ENOSPC|No space left/u.test(text)) return 'space';
 	if (
 		status === 429 ||
-		/EMFILE|ENFILE|\b53300\b/u.test(text) ||
+		/EMFILE|ENFILE|\b53300\b|SlowDown|ThrottlingException/u.test(text) ||
 		/rate.?limit|slow.?down|too many (?:requests|clients|connections)/iu.test(
 			text
 		)
@@ -234,6 +294,23 @@ export const recordAuditFailure = (
 	key: string,
 	error: unknown
 ) => recordAuditProblem(series, key, auditFailureKind(error));
+
+/** Run one call to a dependency and record it: a thrown error by its kind,
+ *  anything else as a success. */
+export const recordAuditCall = async <Result>(
+	series: AuditHealthSeries,
+	key: string,
+	call: () => Promise<Result> | Result
+): Promise<Result> => {
+	try {
+		const result = await call();
+		recordAuditSuccess(series, key);
+		return result;
+	} catch (error) {
+		recordAuditFailure(series, key, error);
+		throw error;
+	}
+};
 
 /** Note that something started; call the result when it is over. */
 export const startAuditWait = (series: AuditHealthSeries, key: string) => {

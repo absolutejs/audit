@@ -5,6 +5,29 @@
 		{
 			"changes": [
 				{
+					"kind": "fixed",
+					"summary": "Failures are classified by SQLSTATEs in errno (Bun SQL), the AWS SDK's $metadata.httpStatusCode, and S3 credential and throttling errors (InvalidAccessKeyId, SignatureDoesNotMatch, ExpiredToken, SlowDown), which all read as plain errors before",
+					"symbols": [
+						"auditFailureKind"
+					]
+				},
+				{
+					"kind": "added",
+					"summary": "Sinks and stores can record into the health log: recordAuditCall, recordAuditSuccess/Problem/Failure, auditSinkId and auditFailure(kind) hints (read through causes) are exported from @absolutejs/audit/health; new kinds schema (missing tables, fails at once), readonly and space",
+					"symbols": [
+						"recordAuditCall",
+						"auditFailure",
+						"auditFailureKind",
+						"AuditFailureKind"
+					]
+				}
+			],
+			"date": "2026-12-22",
+			"version": "0.4.0"
+		},
+		{
+			"changes": [
+				{
 					"kind": "added",
 					"summary": "`@absolutejs/audit/health`: ten health checks for a status page, covering writes to each sink, refused records, stopped chain writers, broken chains, `onError`, and saving, delivering and reviewing outbox records",
 					"symbols": [

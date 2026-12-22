@@ -222,6 +222,15 @@ Options: `windowMs` (15 min), `failAfter` (3), `warnShare` (0.01, for copies and
 failing check passes with `observed.wouldBe`), `exclude`, `describe` and `group`.
 The log is per process: each instance reports what it saw itself.
 
+Sinks and stores record their own work with `recordAuditCall` and
+`recordAuditFailure` from `@absolutejs/audit/health`, keyed by a part name or
+`auditSinkId(sink)`, never by anything from a record. A sink that knows what
+kind of failure an error is says so with `auditFailure('full', message, { cause })`.
+Failures read through their causes and are classified as refused credentials
+(including S3's `InvalidAccessKeyId`, `SignatureDoesNotMatch`, `ExpiredToken`),
+missing tables, read-only, out of space, busy, timeout, unreachable or refused.
+Missing tables and refused credentials fail at once.
+
 ## Migration from 0.2
 
 All sinks are required by default. A successful append waits for every required append and any corresponding flush. For a secondary mirror, wrap the sink in `bestEffort(sink)`. It still receives events and contributes to metrics. Its failures do not veto the primary result. Sink acceptance inherits the destination's durability guarantees. A memory or console sink is unsuitable as the sole durable record.
