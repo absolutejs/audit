@@ -30,7 +30,20 @@ import {
 	type AuditHealthSeries
 } from './healthLog';
 
-export { clearAuditHealthLog, type AuditHealthEvent } from './healthLog';
+export {
+	AUDIT_FAILURE,
+	auditFailure,
+	auditFailureKind,
+	auditSinkId,
+	clearAuditHealthLog,
+	recordAuditCall,
+	recordAuditFailure,
+	recordAuditProblem,
+	recordAuditSuccess,
+	type AuditFailureKind,
+	type AuditHealthEvent,
+	type AuditHealthSeries
+} from './healthLog';
 
 export type AuditHealthCheckName =
 	| 'audit_delivery'
@@ -92,7 +105,11 @@ const BROKEN_SHARE = 0.5;
 const ATTEMPTS_TO_JUDGE = 5;
 
 /* These stay until something changes, so one is enough. */
-const LASTING: readonly AuditHealthEvent['kind'][] = ['credentials', 'full'];
+const LASTING: readonly AuditHealthEvent['kind'][] = [
+	'credentials',
+	'full',
+	'schema'
+];
 const REASONS: Partial<Record<AuditFailureKind, string>> = {
 	busy: ': it is turning requests away',
 	closed: ': it was already closed',
@@ -101,6 +118,9 @@ const REASONS: Partial<Record<AuditFailureKind, string>> = {
 	full: ': too many are already waiting',
 	invalid: ': they are malformed',
 	paused: ': its writer stopped after an earlier failure',
+	readonly: ': it only accepts reads',
+	schema: ': its tables are missing or out of date',
+	space: ': it is out of space',
 	rejected: ': it refuses what is sent',
 	timeout: ": it doesn't answer in time"
 };
