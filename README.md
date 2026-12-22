@@ -209,6 +209,7 @@ const checker = createHealthChecker({
 | `audit_outbox_staging` | a change couldn't be saved with its record (what your own code throws doesn't count) | 3 in a row or half of them |
 | `audit_outbox_delivery` | claiming or delivering a saved record failed | 3 in a row or half of them |
 | `audit_outbox_worker` | a saved record waited 10 minutes for a worker that ran in this process before | never: leave it out if the worker moves between processes |
+| `audit_reads` | a sink's `list` or `prune` failed (recorded by the sink, keyed by sink and operation) | 3 in a row or half of them; at once for refused credentials or missing tables |
 | `audit_reviews` | records wait for a person, or can't be read | never: they are kept |
 
 Each sink is judged by itself, so one that always fails can't hide behind the

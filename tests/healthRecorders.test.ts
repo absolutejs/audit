@@ -49,3 +49,24 @@ describe('audit health recorders', () => {
 		]);
 	});
 });
+
+describe('audit_reads', () => {
+	test('a sink whose list keeps failing fails the check', async () => {
+		const { createAuditHealthChecks } = await import('../src/health');
+		const fail = () =>
+			recordAuditCall('reads', 'postgres.list', async () => {
+				throw Object.assign(new Error('refused'), { code: 'ECONNREFUSED' });
+			}).catch(() => undefined);
+		await fail();
+		await fail();
+		await fail();
+		const check = createAuditHealthChecks({ graceMs: 0 }).find(
+			(entry) => entry.name === 'audit_reads'
+		);
+		const result = await check?.check();
+		expect(result?.status).toBe('fail');
+		expect(result?.message).toBe(
+			"Reading the audit trail failed 3 times in a row: it can't be reached"
+		);
+	});
+});

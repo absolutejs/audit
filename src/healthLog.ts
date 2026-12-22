@@ -10,7 +10,9 @@ export type AuditHealthSeries =
 	| 'copies'
 	| 'delivery'
 	| 'intake'
-	| 'outbox';
+	| 'outbox'
+	/** Reading and pruning a sink (`list`, `prune`), recorded by the sink. */
+	| 'reads';
 
 /** A failure's meaning. Refused credentials and a full queue or a stopped
  *  writer last until something changes. */

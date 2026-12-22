@@ -5,6 +5,21 @@
 		{
 			"changes": [
 				{
+					"kind": "added",
+					"summary": "A reads series and an audit_reads check: a sink records its list and prune with recordAuditCall('reads', ...), so a trail that can be written but not read or pruned is no longer invisible",
+					"symbols": [
+						"createAuditHealthChecks",
+						"AuditHealthSeries",
+						"AuditHealthCheckName"
+					]
+				}
+			],
+			"date": "2026-12-22",
+			"version": "0.4.1"
+		},
+		{
+			"changes": [
+				{
 					"kind": "fixed",
 					"summary": "Failures are classified by SQLSTATEs in errno (Bun SQL), the AWS SDK's $metadata.httpStatusCode, and S3 credential and throttling errors (InvalidAccessKeyId, SignatureDoesNotMatch, ExpiredToken, SlowDown), which all read as plain errors before",
 					"symbols": [

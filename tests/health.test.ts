@@ -51,7 +51,7 @@ beforeEach(clearAuditHealthLog);
 describe("audit health", () => {
   test("quiet is never broken, and every check is described for the team", async () => {
     const checks = createAuditHealthChecks({ graceMs: 0 });
-    expect(checks).toHaveLength(10);
+    expect(checks).toHaveLength(11);
     for (const { describe: described, name } of checks) {
       expect(described?.audience).toBe("team");
       expect(described?.source).toBe("@absolutejs/audit");
@@ -384,7 +384,7 @@ describe("audit health", () => {
       exclude: ["audit_outbox_worker"],
       group: "Compliance",
     });
-    expect(checks).toHaveLength(9);
+    expect(checks).toHaveLength(10);
     expect(
       checks.find(({ name }) => name === "audit_delivery")?.describe,
     ).toMatchObject({
