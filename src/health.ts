@@ -55,6 +55,7 @@ export type AuditHealthCheckName =
 	| 'audit_outbox_staging'
 	| 'audit_outbox_delivery'
 	| 'audit_outbox_worker'
+	| 'audit_reads'
 	| 'audit_reviews';
 
 export type AuditHealthOptions = {
@@ -392,6 +393,21 @@ export const createAuditHealthChecks = (options: AuditHealthOptions = {}) => {
 					{ share: warnShare }
 				)
 			)
+	);
+
+	add(
+		'audit_reads',
+		{
+			impact: 'degraded',
+			summary:
+				"Records are written, but the trail can't be read or pruned, so nobody can look at it and old records pile up.",
+			title: 'Reading the audit trail'
+		},
+		() =>
+			judge('reads', {
+				failed: 'Reading the audit trail failed',
+				working: 'The audit trail can be read'
+			})
 	);
 
 	add(
